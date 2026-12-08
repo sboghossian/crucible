@@ -1,0 +1,135 @@
+# claude-automerge: merge a PR once it is labelled `claude-automerge` AND every
+# other check on its head commit is green. Generalised from the brain repo's
+# notes-only-automerge.yml. Copy to <repo>/.github/workflows/claude-automerge.yml
+# ONLY via apply.sh (it runs the denylist check first).
+#
+# Gate, all must hold, otherwise the PR stays open for Stephane ("held"):
+#   - the PR carries the label `claude-automerge`
+#   - same-repo branch (no forks), open, not a draft
+#   - author is Stephane or a trusted bot (list below)
+#   - no changed file under .github/ (workflow edits are never auto-merged)
+#   - at least one OTHER check exists and every other check/status is green
+#     (a repo with no CI is held, never merged blind)
+#
+# Security: pull_request_target runs THIS file from the base branch, so a PR
+# cannot edit the gate to merge itself. Nothing from the PR is checked out or
+# executed; the job reads PR metadata and the file list through the API.
+#
+# Layer 1 backstop: refuses to run in any HAQQ-Inc repo, whatever the label.
+name: claude-automerge
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    branches: [main, master]
+
+permissions:
+  contents: write        # merge
+  pull-requests: write   # merge
+  checks: read
+  statuses: read
+
+env:
+  TRUSTED_AUTHORS: "sboghossian,claude[bot],github-actions[bot],app/claude"
+  GATE_NAME: claude-automerge   # must equal the job id/name below
+  WAIT_SECONDS: "1200"
+
+jobs:
+  claude-automerge:
+    if: >-
+      github.repository_owner != 'HAQQ-Inc' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'claude-automerge')
+    # Job-level (not workflow-level) so an unrelated event, whose job is skipped,
+    # cannot cancel a gate that is mid-wait.
+    concurrency:
+      group: claude-automerge-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Gate and merge
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const { owner, repo } = context.repo;
+            const num = pr.number, sha = pr.head.sha;
+            const trusted = process.env.TRUSTED_AUTHORS.split(',');
+            const hold = [];
+
+            if (pr.draft) hold.push('PR is a draft (mark it ready to let the gate merge it)');
+            if (pr.state !== 'open') hold.push('PR is not open');
+            if (!trusted.includes(pr.user.login)) hold.push(`author ${pr.user.login} is not trusted`);
+
+            const files = await github.paginate(github.rest.pulls.listFiles,
+              { owner, repo, pull_number: num, per_page: 100 });
+            if (!files.length) hold.push('no changed files');
+            for (const f of files) {
+              const names = [f.filename, f.previous_filename].filter(Boolean);
+              if (names.some(n => n.startsWith('.github/') || n.split('/').includes('..')))
+                hold.push(`${f.filename}: workflow/CI files are never auto-merged`);
+            }
+
+            const summary = async (title, lines) => {
+              await core.summary.addHeading(title).addList(lines).write();
+              core.info(title + '\n' + lines.join('\n'));
+            };
+            if (hold.length) {
+              await summary(`Held for Stephane: PR #${num}`, hold.slice(0, 50));
+              return;
+            }
+
+            // Wait for every OTHER check to finish, then require all green.
+            const GOOD = new Set(['success', 'neutral', 'skipped']);
+            const deadline = Date.now() + Number(process.env.WAIT_SECONDS) * 1000;
+            let state, details;
+            for (;;) {
+              const runs = (await github.rest.checks.listForRef(
+                { owner, repo, ref: sha, per_page: 100 })).data.check_runs
+                .filter(r => r.name !== process.env.GATE_NAME);
+              const st = (await github.rest.repos.getCombinedStatusForRef(
+                { owner, repo, ref: sha })).data.statuses;
+              const pending = [], failed = [];
+              for (const r of runs) {
+                if (r.status !== 'completed') pending.push(r.name);
+                else if (!GOOD.has(r.conclusion)) failed.push(`${r.name}=${r.conclusion}`);
+              }
+              for (const s of st) {
+                if (s.state === 'pending') pending.push(s.context);
+                else if (s.state !== 'success') failed.push(`${s.context}=${s.state}`);
+              }
+              if (failed.length) { state = 'failed'; details = failed; }
+              else if (pending.length) { state = 'pending'; details = pending; }
+              else if (!runs.length && !st.length) { state = 'no-ci'; details = ['no other checks reported']; }
+              else { state = 'green'; details = []; }
+              // no-ci can be a race with CI starting: only trust it near the deadline
+              if (state === 'green' || state === 'failed') break;
+              if (Date.now() > deadline) break;
+              core.info(`waiting (${state}): ${details.join(', ')}`);
+              await new Promise(r => setTimeout(r, 30000));
+            }
+            if (state !== 'green') {
+              await summary(`Held for Stephane: PR #${num}`,
+                [`checks are ${state}: ${details.join(', ')}`]);
+              return;
+            }
+
+            // Re-read the PR: head moved or label removed while we waited = hold.
+            const fresh = (await github.rest.pulls.get({ owner, repo, pull_number: num })).data;
+            if (fresh.head.sha !== sha || fresh.draft || fresh.state !== 'open' ||
+                !fresh.labels.some(l => l.name === 'claude-automerge')) {
+              await summary(`Held for Stephane: PR #${num}`, ['PR changed while the gate waited']);
+              return;
+            }
+            try {
+              const res = await github.rest.pulls.merge({
+                owner, repo, pull_number: num, sha, merge_method: 'squash',
+                commit_title: `${pr.title} (#${num})`
+              });
+              await summary(`Auto-merged PR #${num}`,
+                [`${files.length} file(s)`, `merge commit ${res.data.sha}`]);
+            } catch (e) {
+              await summary(`Not merged: PR #${num}`, [`GitHub refused the merge: ${e.message}`]);
+              core.setFailed(e.message);
+            }
